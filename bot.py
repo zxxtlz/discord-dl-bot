@@ -782,6 +782,49 @@ def _probe_duration(probe: dict) -> float | None:
         return None
 
 
+def _probe_frame_rate(probe: dict) -> float | None:
+    for s in probe.get("streams") or []:
+        if s.get("codec_type") == "video":
+            fps = _parse_fps(s.get("avg_frame_rate")) or _parse_fps(s.get("r_frame_rate"))
+            if fps and fps > 0:
+                return fps
+    return None
+
+
+def _probe_nb_frames(probe: dict) -> int | None:
+    for s in probe.get("streams") or []:
+        if s.get("codec_type") == "video":
+            n = s.get("nb_frames")
+            try:
+                if n is None:
+                    continue
+                v = int(float(n))
+                if v > 0:
+                    return v
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _parse_fps(value: str | None) -> float | None:
+    if not value or value in {"0/0", "N/A"}:
+        return None
+    if "/" in value:
+        num_s, den_s = value.split("/", 1)
+        try:
+            num = float(num_s)
+            den = float(den_s)
+            if den == 0:
+                return None
+            return num / den
+        except ValueError:
+            return None
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
 async def convert_to_gif(src_path: str, max_bytes: int) -> str:
     """Convert an image/video to a GIF under max_bytes. Returns output path."""
     if not shutil.which("ffmpeg"):
@@ -794,77 +837,140 @@ async def convert_to_gif(src_path: str, max_bytes: int) -> str:
 
     src_w, src_h = _probe_dimensions(probe)
     duration = _probe_duration(probe)
+    src_fps = _probe_frame_rate(probe)
+    nb_frames = _probe_nb_frames(probe)
+
+    # Estimate frame count to decide how aggressive to be with resolution/fps.
+    est_frames = None
+    if nb_frames:
+        est_frames = float(nb_frames)
+    elif duration and src_fps:
+        est_frames = duration * min(src_fps, 60.0)
+    elif duration:
+        est_frames = duration * 15.0  # conservative guess
 
     max_dim = max([v for v in [src_w, src_h] if v] or [0])
-    width_candidates = [720, 640, 512, 480, 384, 320, 256, 192, 160]
+
+    # Base quality candidates (higher = better looking, larger file)
+    width_candidates = [720, 640, 560, 480, 400, 320, 256, 224, 192, 160, 128]
     if max_dim:
-        width_candidates = [w for w in width_candidates if w <= max_dim] + width_candidates[-3:]
+        width_candidates = [w for w in width_candidates if w <= max_dim] + [160, 128]
+
+    # For long/high-frame-count clips, prefer lowering resolution first so motion stays smoother.
+    # (Lower res reduces size a lot; keeping reasonable FPS avoids choppy playback.)
+    if (duration and duration > 10) or (est_frames and est_frames > 180):
+        width_candidates = [w for w in width_candidates if w <= 560]
+    if (duration and duration > 20) or (est_frames and est_frames > 360):
+        width_candidates = [w for w in width_candidates if w <= 480]
+    if (duration and duration > 35) or (est_frames and est_frames > 700):
+        width_candidates = [w for w in width_candidates if w <= 400]
+    if (duration and duration > 60) or (est_frames and est_frames > 1200):
+        width_candidates = [w for w in width_candidates if w <= 320]
+
+    # Dedupe widths preserving order
     seen = set()
     widths = []
     for w in width_candidates:
-        if w in seen:
+        if w in seen or w <= 0:
             continue
         seen.add(w)
         widths.append(w)
     if not widths:
-        widths = [480, 320, 256]
+        widths = [480, 320, 256, 192, 160]
 
-    fps_candidates = [15, 12, 10, 8, 6]
-    if duration and duration > 30:
-        fps_candidates = [12, 10, 8, 6, 5]
-    if duration and duration > 60:
-        fps_candidates = [10, 8, 6, 5, 4]
+    # FPS candidates: keep motion smooth when possible, but cap for very long clips.
+    fps_candidates = [15, 12, 10, 8]
+    if duration and duration > 20:
+        fps_candidates = [12, 10, 8, 6]
+    if duration and duration > 45:
+        fps_candidates = [10, 8, 6, 5]
+    if duration and duration > 90:
+        fps_candidates = [8, 6, 5, 4]
 
-    attempts = []
-    for w in widths:
-        for fps in fps_candidates:
-            attempts.append((w, fps))
-    # dedupe
-    deduped = []
+    # Build attempts. For high frame counts, try lower widths before dropping FPS too far.
+    attempts: list[tuple[int, int, int]] = []  # (width, fps, colors)
+    color_candidates = [256, 128, 96, 64]
+
+    def add_attempt(width: int, fps: int, colors: int = 256):
+        attempts.append((width, fps, colors))
+
+    if est_frames and est_frames > 500:
+        # Smoothness-first pass: keep fps, shrink resolution.
+        for fps in fps_candidates[:3]:
+            for w in widths:
+                add_attempt(w, fps, 256)
+        # Then reduce colors/fps more aggressively.
+        for fps in fps_candidates[1:]:
+            for w in widths:
+                add_attempt(w, fps, 128)
+        for fps in fps_candidates[2:]:
+            for w in widths[2:]:
+                add_attempt(w, fps, 64)
+    else:
+        # Balanced pass: try decent sizes first, then step down.
+        for w in widths:
+            for fps in fps_candidates:
+                add_attempt(w, fps, 256)
+        for w in widths[2:]:
+            for fps in fps_candidates[1:]:
+                add_attempt(w, fps, 128)
+
+    # Dedupe attempts preserving order
+    deduped: list[tuple[int, int, int]] = []
     seen = set()
-    for p in attempts:
-        if p in seen:
+    for item in attempts:
+        if item in seen:
             continue
-        seen.add(p)
-        deduped.append(p)
-    attempts = deduped[:18]
+        seen.add(item)
+        deduped.append(item)
+    attempts = deduped[:28]  # cap attempts to limit CPU time
 
-    for i, (width, fps) in enumerate(attempts, start=1):
+    for i, (width, fps, colors) in enumerate(attempts, start=1):
         fd, out_path = tempfile.mkstemp(prefix="discord_gif_", suffix=".gif")
         os.close(fd)
+
+        palette = f"palettegen=stats_mode=diff:max_colors={colors}"
         vf = (
             f"fps={fps},scale={width}:-1:flags=lanczos,"
-            "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5"
+            f"split[s0][s1];[s0]{palette}[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5"
         )
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error",
-            "-y", "-i", src_path,
+            "-y",
+            "-i", src_path,
             "-vf", vf,
             "-loop", "0",
             out_path,
         ]
         code, _, err = await run_cmd(cmd)
         if code != 0:
-            try: os.remove(out_path)
-            except OSError: pass
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
             if i == len(attempts):
                 raise ValueError(f"Failed to convert media to GIF: {err.strip() or 'ffmpeg error'}")
             continue
+
         size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
         if 0 < size <= max_bytes:
             return out_path
-        try: os.remove(out_path)
-        except OSError: pass
 
-    # last resort
+        try:
+            os.remove(out_path)
+        except OSError:
+            pass
+
+    # Last-resort tiny encode
     fd, out_path = tempfile.mkstemp(prefix="discord_gif_", suffix=".gif")
     os.close(fd)
-    vf = "fps=6,scale=160:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=64[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5"
-    code, _, err = await run_cmd(["ffmpeg","-hide_banner","-loglevel","error","-y","-i",src_path,"-vf",vf,"-loop","0",out_path])
+    vf = "fps=5,scale=128:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=64[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5"
+    code, _, err = await run_cmd(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", src_path, "-vf", vf, "-loop", "0", out_path])
     if code == 0 and os.path.exists(out_path) and 0 < os.path.getsize(out_path) <= max_bytes:
         return out_path
     try:
-        if os.path.exists(out_path): os.remove(out_path)
+        if os.path.exists(out_path):
+            os.remove(out_path)
     except OSError:
         pass
     raise ValueError(f"Could not make a GIF under {max_bytes / (1024 * 1024):.0f} MB. Try a shorter/smaller clip.")
