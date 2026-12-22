@@ -516,7 +516,7 @@ async def download_to_temp(url: str, session: aiohttp.ClientSession, max_bytes: 
 def _extract_url_from_text(text: str) -> str | None:
     # Discord sometimes wraps URLs in angle brackets to suppress embeds: <https://...>
     for part in text.replace("\n", " ").split():
-        part = part.strip().strip("<>")
+        part = part.strip().strip("<>[]")
         if part.startswith("http://") or part.startswith("https://"):
             return part
     return None
