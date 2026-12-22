@@ -20,6 +20,9 @@ MAX_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "120"))
 # Max source size for conversion inputs (bytes). Defaults to 100 MB.
 MAX_SOURCE_BYTES = int(os.environ.get("MAX_SOURCE_MB", "100")) * 1024 * 1024
+# EZGIF's own upload limit is 200 MB.
+EZGIF_MAX_BYTES = 200 * 1024 * 1024
+EZGIF_UPLOAD_URL = "https://ezgif.com/video-to-gif"
 
 intents = discord.Intents.default()
 intents.message_content = True  # Must also be enabled in the Discord Developer Portal
@@ -536,11 +539,83 @@ def _is_tenor_gif_url(url: str) -> bool:
     return "tenor.com" in host
 
 
+def _prefer_video_url(media_urls: list[str]) -> str:
+    """Pick the best URL for EZGIF's video-to-gif tool (prefer a video file)."""
+    video_exts = (".mp4", ".webm", ".mov", ".mkv", ".m4v", ".gif", ".avi", ".mpeg", ".mpg")
+    for u in media_urls:
+        low = u.lower().split("?")[0].split("#")[0]
+        if "video.twimg.com" in low or low.endswith(video_exts):
+            return u
+    return media_urls[0]
+
+
+def _ezgif_loaded_url(location: str) -> str | None:
+    """Return the EZGIF preloaded conversion URL from a redirect, or None on error."""
+    if not location or "err=" in location:
+        return None
+    loc = location.strip()
+    if loc.startswith("/"):
+        loc = "https://ezgif.com" + loc
+    if re.search(r"ezgif\.com/(video-to-gif|maker)/ezgif-[^/?#]+\.html", loc, flags=re.I):
+        return loc
+    return None
+
+
+async def create_ezgif_link(
+    media_url: str,
+    session: aiohttp.ClientSession,
+    tmp_paths: list[str],
+) -> str:
+    """
+    Load media onto EZGIF's Video to GIF page and return the direct link.
+
+    First asks EZGIF to fetch the URL directly ("load file from URL"). If that
+    fails (e.g. Discord CDN or a host blocking EZGIF), download the media here
+    and upload it to EZGIF as a file instead.
+    """
+    err_hint = ""
+    try:
+        async with session.post(
+            EZGIF_UPLOAD_URL,
+            data={"new-image-url": media_url, "upload": "Upload file!"},
+            allow_redirects=False,
+        ) as resp:
+            loc = resp.headers.get("Location", "")
+            loaded = _ezgif_loaded_url(loc)
+            if loaded:
+                return loaded
+            err_hint = loc or f"HTTP {resp.status}"
+    except aiohttp.ClientError:
+        pass
+
+    # Fallback: upload the file itself so attachments / restricted URLs still work.
+    src_path, src_name = await download_to_temp(media_url, session, max_bytes=EZGIF_MAX_BYTES)
+    tmp_paths.append(src_path)
+
+    content_type = mimetypes.guess_type(src_name)[0] or "application/octet-stream"
+    with open(src_path, "rb") as f:
+        form = aiohttp.FormData()
+        form.add_field("new-image", f, filename=src_name, content_type=content_type)
+        form.add_field("upload", "Upload file!")
+        async with session.post(
+            EZGIF_UPLOAD_URL,
+            data=form,
+            allow_redirects=False,
+        ) as resp:
+            loc = resp.headers.get("Location", "")
+            loaded = _ezgif_loaded_url(loc)
+            if loaded:
+                return loaded
+            err_hint = loc or f"HTTP {resp.status}"
+
+    raise ValueError(f"EZGIF could not load that media ({err_hint}).")
+
+
 @client.event
 async def on_ready():
     print(f"Logged in as {client.user} (id: {client.user.id})")
     print(f"Max upload size: {MAX_BYTES / (1024 * 1024):.0f} MB per file")
-    print("Ready. Use: .dl <url> | .gif <url or attachment>")
+    print("Ready. Use: .dl <url> | .gif <url or attachment> | .ezgif <url or attachment>")
 
 
 @client.event
@@ -579,16 +654,35 @@ async def on_message(message: discord.Message):
             return
         # fall through to processing
 
+    if lower == ".ezgif":
+        has_attachment = bool(message.attachments)
+        has_ref = bool(message.reference and getattr(message.reference, "resolved", None))
+        if not (has_attachment or has_ref):
+            await message.reply(
+                "Usage: `.ezgif <url>` or attach media with `.ezgif`\n"
+                "Loads the media onto EZGIF so you can pick the size, FPS, quality, "
+                "and optimize options there.\n"
+                "Examples:\n"
+                "- `.ezgif https://example.com/video.mp4`\n"
+                "- `.ezgif https://x.com/user/status/1234567890`\n"
+                "- (upload a video/image and put `.ezgif` in the message)\n"
+                "- (reply to a message containing media with `.ezgif`)"
+            )
+            return
+
     is_dl = lower.startswith(".dl ")
     is_gif = lower.startswith(".gif ") or lower.startswith(".togif ") or lower == ".gif" or lower == ".togif"
+    is_ezgif = lower == ".ezgif" or lower.startswith(".ezgif ")
     # Also support ".gif" with attachment but no args handled above; handle attachment case here
     if lower.startswith(".gif") and not (lower == ".gif" or lower.startswith(".gif ")):
         # could be ".giffoo" - ignore
         is_gif = False
     if lower.startswith(".togif") and not (lower == ".togif" or lower.startswith(".togif ")):
         is_gif = False
+    if lower.startswith(".ezgif") and not is_ezgif:
+        is_ezgif = False
 
-    if not (is_dl or is_gif):
+    if not (is_dl or is_gif or is_ezgif):
         return
 
     # Determine source URL (from message text, attachment, or replied-to message)
@@ -628,6 +722,16 @@ async def on_message(message: discord.Message):
 
                 if not media_urls:
                     await message.reply("No media found to process.")
+                    return
+
+                if is_ezgif:
+                    ezgif_url = await create_ezgif_link(
+                        _prefer_video_url(media_urls), session, tmp_paths
+                    )
+                    await message.reply(
+                        "Your media is loaded on EZGIF — pick your size/FPS/quality, "
+                        "then convert and optimize there:\n" + ezgif_url
+                    )
                     return
 
                 if is_dl:
