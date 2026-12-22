@@ -710,21 +710,6 @@ async def on_message(message: discord.Message):
                     pass
 
 
-def main():
-    if not TOKEN:
-        raise SystemExit(
-            "Missing DISCORD_TOKEN.\n"
-            "1. Copy .env.example to .env\n"
-            "2. Put your bot token in .env\n"
-            "3. Run the bot again"
-        )
-    client.run(TOKEN)
-
-
-if __name__ == "__main__":
-    main()
-
-
 async def run_cmd(cmd: list[str]) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -883,3 +868,18 @@ async def convert_to_gif(src_path: str, max_bytes: int) -> str:
     except OSError:
         pass
     raise ValueError(f"Could not make a GIF under {max_bytes / (1024 * 1024):.0f} MB. Try a shorter/smaller clip.")
+
+
+def main():
+    if not TOKEN:
+        raise SystemExit(
+            "Missing DISCORD_TOKEN.\n"
+            "1. Copy .env.example to .env\n"
+            "2. Put your bot token in .env\n"
+            "3. Run the bot again"
+        )
+    client.run(TOKEN)
+
+
+if __name__ == "__main__":
+    main()
