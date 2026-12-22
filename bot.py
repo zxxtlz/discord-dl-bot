@@ -1,6 +1,8 @@
+import asyncio
 import mimetypes
 import os
 import re
+import shutil
 import tempfile
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -16,6 +18,8 @@ TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 MAX_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "20")) * 1024 * 1024
 # Request timeout in seconds
 DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "120"))
+# Max source size for conversion inputs (bytes). Defaults to 100 MB.
+MAX_SOURCE_BYTES = int(os.environ.get("MAX_SOURCE_MB", "100")) * 1024 * 1024
 
 intents = discord.Intents.default()
 intents.message_content = True  # Must also be enabled in the Discord Developer Portal
@@ -430,7 +434,7 @@ async def resolve_media_urls(url: str, session: aiohttp.ClientSession) -> list[s
     return [url]
 
 
-async def download_to_temp(url: str, session: aiohttp.ClientSession) -> tuple[str, str]:
+async def download_to_temp(url: str, session: aiohttp.ClientSession, max_bytes: int | None = None) -> tuple[str, str]:
     """
     Download a URL to a temporary file using the provided session.
 
@@ -445,9 +449,10 @@ async def download_to_temp(url: str, session: aiohttp.ClientSession) -> tuple[st
         if content_length:
             try:
                 size = int(content_length)
-                if size > MAX_BYTES:
+                limit = MAX_BYTES if max_bytes is None else max_bytes
+                if size > limit:
                     size_mb = size / (1024 * 1024)
-                    limit_mb = MAX_BYTES / (1024 * 1024)
+                    limit_mb = limit / (1024 * 1024)
                     raise ValueError(
                         f"File is too large ({size_mb:.1f} MB). "
                         f"Limit is {limit_mb:.0f} MB."
@@ -481,9 +486,10 @@ async def download_to_temp(url: str, session: aiohttp.ClientSession) -> tuple[st
             with open(tmp_path, "wb") as f:
                 async for chunk in resp.content.iter_chunked(64 * 1024):
                     total += len(chunk)
-                    if total > MAX_BYTES:
+                    limit = MAX_BYTES if max_bytes is None else max_bytes
+                    if total > limit:
                         raise ValueError(
-                            f"File is too large (over {MAX_BYTES / (1024 * 1024):.0f} MB limit)."
+                            f"File is too large to download (over {limit / (1024 * 1024):.0f} MB limit)."
                         )
                     f.write(chunk)
         except Exception:
@@ -504,11 +510,37 @@ async def download_to_temp(url: str, session: aiohttp.ClientSession) -> tuple[st
         return tmp_path, name
 
 
+def _extract_url_from_text(text: str) -> str | None:
+    # Discord sometimes wraps URLs in angle brackets to suppress embeds: <https://...>
+    for part in text.replace("\n", " ").split():
+        part = part.strip().strip("<>")
+        if part.startswith("http://") or part.startswith("https://"):
+            return part
+    return None
+
+
+def _pick_message_attachment_url(message: discord.Message) -> str | None:
+    # Prefer video/image attachments
+    for att in message.attachments:
+        ct = (att.content_type or "").lower()
+        name = (att.filename or "").lower()
+        if ct.startswith("image/") or ct.startswith("video/") or name.endswith((".gif", ".mp4", ".mov", ".webm", ".mkv", ".png", ".jpg", ".jpeg", ".webp")):
+            return att.url
+    if message.attachments:
+        return message.attachments[0].url
+    return None
+
+
+def _is_tenor_gif_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return "tenor.com" in host
+
+
 @client.event
 async def on_ready():
     print(f"Logged in as {client.user} (id: {client.user.id})")
     print(f"Max upload size: {MAX_BYTES / (1024 * 1024):.0f} MB per file")
-    print("Ready. Use: .dl <url>")
+    print("Ready. Use: .dl <url> | .gif <url or attachment>")
 
 
 @client.event
@@ -517,10 +549,11 @@ async def on_message(message: discord.Message):
     if message.author.bot:
         return
 
-    content = message.content.strip()
+    content = (message.content or "").strip()
+    lower = content.lower()
 
-    # Support ".dl <url>" (and also just ".dl" for help)
-    if content.lower() == ".dl":
+    # Help
+    if lower == ".dl":
         await message.reply(
             "Usage: `.dl <url>`\n"
             "Examples:\n"
@@ -530,23 +563,49 @@ async def on_message(message: discord.Message):
         )
         return
 
-    if not content.lower().startswith(".dl "):
+    if lower in {".gif", ".togif"}:
+        # If there's an attachment or a replied-to media message, process it; otherwise show help.
+        has_attachment = bool(message.attachments)
+        has_ref = bool(message.reference and getattr(message.reference, "resolved", None))
+        if not (has_attachment or has_ref):
+            await message.reply(
+                "Usage: `.gif <url>` or attach an image/video with `.gif`\n"
+                "Examples:\n"
+                "- `.gif https://example.com/video.mp4`\n"
+                "- `.gif https://x.com/user/status/1234567890`\n"
+                "- (upload an image/video and put `.gif` in the message)\n"
+                "- (reply to a message containing media with `.gif`)"
+            )
+            return
+        # fall through to processing
+
+    is_dl = lower.startswith(".dl ")
+    is_gif = lower.startswith(".gif ") or lower.startswith(".togif ") or lower == ".gif" or lower == ".togif"
+    # Also support ".gif" with attachment but no args handled above; handle attachment case here
+    if lower.startswith(".gif") and not (lower == ".gif" or lower.startswith(".gif ")):
+        # could be ".giffoo" - ignore
+        is_gif = False
+    if lower.startswith(".togif") and not (lower == ".togif" or lower.startswith(".togif ")):
+        is_gif = False
+
+    if not (is_dl or is_gif):
         return
 
-    url = content[4:].strip()
-    # Discord sometimes wraps URLs in angle brackets to suppress embeds: <https://...>
-    if url.startswith("<") and url.endswith(">"):
-        url = url[1:-1].strip()
+    # Determine source URL (from message text, attachment, or replied-to message)
+    url = _extract_url_from_text(content)
+    if not url:
+        url = _pick_message_attachment_url(message)
 
-    # If the message contains extra text, try to pick the first URL-like token
-    if " " in url:
-        for part in url.split():
-            if part.startswith("http://") or part.startswith("https://"):
-                url = part.strip("<>")
-                break
+    # If user replied to a message containing media/link, allow using that
+    if not url and message.reference and message.reference.resolved and isinstance(message.reference.resolved, discord.Message):
+        ref = message.reference.resolved
+        url = _extract_url_from_text(ref.content or "") or _pick_message_attachment_url(ref)
 
-    if not (url.startswith("http://") or url.startswith("https://")):
-        await message.reply("Please provide a valid http/https URL.\nUsage: `.dl <url>`")
+    if not url:
+        if is_dl:
+            await message.reply("Please provide a valid http/https URL.\nUsage: `.dl <url>`")
+        else:
+            await message.reply("Send a link or attach an image/video.\nUsage: `.gif <url>` (or attach media with `.gif`)")
         return
 
     tmp_paths: list[str] = []
@@ -563,36 +622,82 @@ async def on_message(message: discord.Message):
                 try:
                     media_urls = await resolve_media_urls(url, session)
                 except ValueError:
-                    # Re-raise user-facing errors as-is
                     raise
                 except Exception as e:
                     raise ValueError(f"Failed to resolve media from that link: {e}")
 
-                # Download each media URL (dedupe just in case)
-                files: list[discord.File] = []
-                seen_urls: set[str] = set()
-                for media_url in media_urls:
-                    if media_url in seen_urls:
-                        continue
-                    seen_urls.add(media_url)
-                    tmp_path, filename = await download_to_temp(media_url, session)
-                    tmp_paths.append(tmp_path)
-                    files.append(discord.File(tmp_path, filename=filename))
-
-                if not files:
-                    await message.reply("No media found to upload.")
+                if not media_urls:
+                    await message.reply("No media found to process.")
                     return
 
-                # Discord allows multiple attachments in one message (within size limits).
-                await message.reply(files=files)
+                if is_dl:
+                    # Download each media URL (dedupe just in case)
+                    files: list[discord.File] = []
+                    seen_urls: set[str] = set()
+                    for media_url in media_urls:
+                        if media_url in seen_urls:
+                            continue
+                        seen_urls.add(media_url)
+                        tmp_path, filename = await download_to_temp(media_url, session, max_bytes=MAX_BYTES)
+                        tmp_paths.append(tmp_path)
+                        files.append(discord.File(tmp_path, filename=filename))
+
+                    if not files:
+                        await message.reply("No media found to upload.")
+                        return
+
+                    await message.reply(files=files)
+                    return
+
+                # .gif / .togif: use the first resolved media item
+                media_url = media_urls[0]
+                # Some Tenor pages resolve weirdly; if it's a page URL, try to scrape media from it
+                if _is_tenor_gif_url(media_url) and not re.search(r"\.(gif|mp4|webm|mov)(?:\?|$)", media_url, re.I):
+                    # Try to extract direct media from the page
+                    scraped = await _extract_media_from_twitter_page(media_url, session)  # harmless; returns [] for non-twitter
+                    # Fallback: simple direct-link scrape
+                    if not scraped:
+                        async with session.get(media_url, allow_redirects=True) as resp:
+                            if resp.status == 200:
+                                html = await resp.text(errors="ignore")
+                                m = re.search(r'https?://[^"\']+\.(?:mp4|gif)[^"\']*', html, re.I)
+                                if m:
+                                    media_url = m.group(0).replace("&amp;", "&")
+                    else:
+                        media_url = scraped[0]
+
+                src_path, src_name = await download_to_temp(media_url, session, max_bytes=MAX_SOURCE_BYTES)
+                tmp_paths.append(src_path)
+
+                # If it's already a GIF and small enough, just send it back.
+                try:
+                    src_size = os.path.getsize(src_path)
+                except OSError:
+                    src_size = 0
+                if src_name.lower().endswith(".gif") and 0 < src_size <= MAX_BYTES:
+                    await message.reply(file=discord.File(src_path, filename=src_name))
+                    return
+
+                # Convert to GIF (compressed to fit Discord limit)
+                gif_path = await convert_to_gif(src_path, MAX_BYTES)
+                tmp_paths.append(gif_path)
+
+                out_name = Path(src_name).stem or "converted"
+                out_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", out_name).strip("._ ") or "converted"
+                out_name = out_name[:80] + ".gif"
+
+                # Final size guard
+                gif_size = os.path.getsize(gif_path)
+                if gif_size > MAX_BYTES:
+                    raise ValueError(f"Converted GIF is still too large ({gif_size / (1024 * 1024):.1f} MB).")
+
+                await message.reply(file=discord.File(gif_path, filename=out_name))
 
     except ValueError as e:
-        # User-facing errors (bad URL, too large, etc.)
         await message.reply(str(e))
     except aiohttp.ClientError as e:
         await message.reply(f"Failed to download: {e}")
     except discord.HTTPException as e:
-        # Common case: total payload too large or other upload issue
         await message.reply(f"Failed to upload to Discord: {e}")
     except Exception as e:
         await message.reply(f"Something went wrong: {e}")
@@ -618,3 +723,163 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+async def run_cmd(cmd: list[str]) -> tuple[int, str, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout_b, stderr_b = await proc.communicate()
+    stdout = (stdout_b or b"").decode(errors="ignore")
+    stderr = (stderr_b or b"").decode(errors="ignore")
+    return proc.returncode, stdout, stderr
+
+
+async def probe_media(path: str) -> dict:
+    """Return ffprobe info (or empty dict on failure)."""
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration,size:stream=codec_type,width,height,avg_frame_rate,nb_frames",
+        "-of", "json",
+        path,
+    ]
+    code, out, _ = await run_cmd(cmd)
+    if code != 0:
+        return {}
+    try:
+        import json
+        return json.loads(out)
+    except Exception:
+        return {}
+
+
+def _media_kind(probe: dict, fallback_name: str = "") -> str:
+    streams = probe.get("streams") or []
+    has_video = any(s.get("codec_type") == "video" for s in streams)
+    has_audio_only = bool(streams) and all(s.get("codec_type") == "audio" for s in streams)
+    if has_audio_only:
+        return "audio"
+    if has_video:
+        return "video"
+    ext = Path(fallback_name).suffix.lower()
+    if ext in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}:
+        return "image"
+    if ext in {".gif", ".mp4", ".mov", ".webm", ".mkv", ".m4v"}:
+        return "video"
+    return "unknown"
+
+
+def _probe_dimensions(probe: dict) -> tuple[int | None, int | None]:
+    for s in probe.get("streams") or []:
+        if s.get("codec_type") == "video":
+            w = s.get("width")
+            h = s.get("height")
+            try:
+                return (int(w) if w else None, int(h) if h else None)
+            except ValueError:
+                return (None, None)
+    return (None, None)
+
+
+def _probe_duration(probe: dict) -> float | None:
+    fmt = probe.get("format") or {}
+    dur = fmt.get("duration")
+    try:
+        if dur is None:
+            return None
+        d = float(dur)
+        if d <= 0:
+            return None
+        return d
+    except (TypeError, ValueError):
+        return None
+
+
+async def convert_to_gif(src_path: str, max_bytes: int) -> str:
+    """Convert an image/video to a GIF under max_bytes. Returns output path."""
+    if not shutil.which("ffmpeg"):
+        raise ValueError("ffmpeg is not installed on the server, so .gif conversion is unavailable.")
+
+    probe = await probe_media(src_path)
+    kind = _media_kind(probe, src_path)
+    if kind == "audio":
+        raise ValueError("That file looks like audio-only. Send an image or video to convert to GIF.")
+
+    src_w, src_h = _probe_dimensions(probe)
+    duration = _probe_duration(probe)
+
+    max_dim = max([v for v in [src_w, src_h] if v] or [0])
+    width_candidates = [720, 640, 512, 480, 384, 320, 256, 192, 160]
+    if max_dim:
+        width_candidates = [w for w in width_candidates if w <= max_dim] + width_candidates[-3:]
+    seen = set()
+    widths = []
+    for w in width_candidates:
+        if w in seen:
+            continue
+        seen.add(w)
+        widths.append(w)
+    if not widths:
+        widths = [480, 320, 256]
+
+    fps_candidates = [15, 12, 10, 8, 6]
+    if duration and duration > 30:
+        fps_candidates = [12, 10, 8, 6, 5]
+    if duration and duration > 60:
+        fps_candidates = [10, 8, 6, 5, 4]
+
+    attempts = []
+    for w in widths:
+        for fps in fps_candidates:
+            attempts.append((w, fps))
+    # dedupe
+    deduped = []
+    seen = set()
+    for p in attempts:
+        if p in seen:
+            continue
+        seen.add(p)
+        deduped.append(p)
+    attempts = deduped[:18]
+
+    for i, (width, fps) in enumerate(attempts, start=1):
+        fd, out_path = tempfile.mkstemp(prefix="discord_gif_", suffix=".gif")
+        os.close(fd)
+        vf = (
+            f"fps={fps},scale={width}:-1:flags=lanczos,"
+            "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5"
+        )
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-y", "-i", src_path,
+            "-vf", vf,
+            "-loop", "0",
+            out_path,
+        ]
+        code, _, err = await run_cmd(cmd)
+        if code != 0:
+            try: os.remove(out_path)
+            except OSError: pass
+            if i == len(attempts):
+                raise ValueError(f"Failed to convert media to GIF: {err.strip() or 'ffmpeg error'}")
+            continue
+        size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+        if 0 < size <= max_bytes:
+            return out_path
+        try: os.remove(out_path)
+        except OSError: pass
+
+    # last resort
+    fd, out_path = tempfile.mkstemp(prefix="discord_gif_", suffix=".gif")
+    os.close(fd)
+    vf = "fps=6,scale=160:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=64[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5"
+    code, _, err = await run_cmd(["ffmpeg","-hide_banner","-loglevel","error","-y","-i",src_path,"-vf",vf,"-loop","0",out_path])
+    if code == 0 and os.path.exists(out_path) and 0 < os.path.getsize(out_path) <= max_bytes:
+        return out_path
+    try:
+        if os.path.exists(out_path): os.remove(out_path)
+    except OSError:
+        pass
+    raise ValueError(f"Could not make a GIF under {max_bytes / (1024 * 1024):.0f} MB. Try a shorter/smaller clip.")
